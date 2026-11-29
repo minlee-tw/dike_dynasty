@@ -42,10 +42,18 @@ value per run), figures/small-dike_far_field_means_grid.png (one
 panel per run: samples, dike shaded, far-field mean ± SD per side) and
 figures/small-dike_far_field_cutoffs_grid.png (one panel per run).
 
+--component Bz runs the same analysis on Bz alone: runs are aligned on the
+Bz dike template, slope noise and cutoffs come from Bz, and outputs get a _bz
+suffix (figures/small-dike_far_field_cutoffs_bz.csv, ..._bz.png). The phone
+turning changes Bz, so the "rotated" runs are left out of the slope noise for
+Bz (they are still analysed and plotted), and there is no IGRF line (Bz is in
+the phone's frame).
+
 Usage (from the repo root):
     python analysis/small_dike_quality.py        # once, for the verdicts
     python analysis/small_dike_far_field.py --scan
     python analysis/small_dike_far_field.py
+    python analysis/small_dike_far_field.py --component Bz
 """
 import argparse
 import csv
@@ -69,6 +77,15 @@ SEARCH_CM = 10.0
 GAP_CM = 5.0
 BLOCK_CM = 4.0  # far-field samples are averaged in blocks this long for standard errors
 DIKE_COLOR = "tab:orange"
+IGRF_UT = 51.18  # Btotal only
+COMPONENT = "Btotal"  # set from --component in main()
+
+
+def out_path(name):
+    """FIG_DIR / name, with _bz (etc.) before the extension for components other than Btotal."""
+    stem, ext = name.rsplit(".", 1)
+    suffix = "" if COMPONENT == "Btotal" else f"_{COMPONENT.lower()}"
+    return FIG_DIR / f"{stem}{suffix}.{ext}"
 
 
 def slope(x, y, width):
@@ -124,7 +141,7 @@ def load_runs():
     with open(FIG_DIR / "small-dike_quality.csv", newline="") as fh:
         verdict = {(int(r["position"]), int(r["run"])): r["verdict"]
                    for r in csv.DictReader(fh)}
-    results, _ = align(regular_runs("small-dike"), "Btotal")
+    results, _ = align(regular_runs("small-dike"), COMPONENT)
     runs = []
     for r in results:
         df = load(r["path"])
@@ -132,8 +149,12 @@ def load_runs():
         runs.append(dict(pos=r["pos"], run=r["run"], v=verdict[r["pos"], r["run"]],
                          match_cm=r["match_cm"],
                          x=df["distance_cm"].to_numpy()[keep] - r["match_cm"],
-                         y=df["Btotal"].to_numpy()[keep]))
+                         y=df[COMPONENT].to_numpy()[keep]))
     return runs
+
+
+# runs whose far fields set the slope noise; rotation only matters for components
+NOISE_VERDICTS = {"Btotal": ("good", "rotated"), "Bz": ("good",)}
 
 
 def detect(runs, width, k):
@@ -142,7 +163,7 @@ def detect(runs, width, k):
         r["s"] = slope(r["x"], r["y"], width)
     noise = robust_sd(np.concatenate(
         [r["s"][(np.abs(r["x"]) >= NOISE_CM) & np.isfinite(r["s"])]
-         for r in runs if r["v"] in ("good", "rotated")]))
+         for r in runs if r["v"] in NOISE_VERDICTS[COMPONENT]]))
     for r in runs:
         r["segs"] = stretches(np.nan_to_num(np.abs(r["s"])) > k * noise, r["x"], PERSIST_CM)
         r["extent"] = dike_extent(r["segs"])
@@ -165,7 +186,10 @@ def scan(runs):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--scan", action="store_true", help="try a grid of windows and thresholds")
+    p.add_argument("--component", default="Btotal", choices=sorted(NOISE_VERDICTS))
     args = p.parse_args()
+    global COMPONENT
+    COMPONENT = args.component
     runs = load_runs()
     if args.scan:
         scan(runs)
@@ -189,7 +213,7 @@ def main():
 
     # Far-field average on each side. With no dike found, the run is split at
     # the template match.
-    print("\nfar-field mean Btotal (µT) on each side; ± = SD of the samples, [cm of far field]")
+    print(f"\nfar-field mean {COMPONENT} (µT) on each side; ± = SD of the samples, [cm of far field]")
     for r in runs:
         a, b = r["cut"] if r["cut"] else (0.0, 0.0)
         r["sides"] = {}
@@ -224,7 +248,7 @@ def main():
         print(f"  P{r['pos']:02d} r{r['run']}: {r['far'][0]:6.2f} ± {r['far'][2]:.3f} (SE)   "
               f"SD {r['far'][1]:.2f}   [{r['far'][3]:.0f} cm, {far.sum()} samples]")
 
-    out = FIG_DIR / "small-dike_far_field_cutoffs.csv"
+    out = out_path("small-dike_far_field_cutoffs.csv")
     with open(out, "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["position", "run", "verdict", "match_cm", "dike_found", "far_left_below_cm",
@@ -271,12 +295,12 @@ def main():
     ax.legend(loc="lower right", fontsize=8)
     ax.set_xlim(-60, 60)
     ax.set_xlabel("Distance from best match to the dike template (cm)", fontsize=12)
-    ax.set_title(f"Small dike: far-field cutoffs per run from the slope over {WINDOW_CM:.0f} cm\n"
+    ax.set_title(f"Small dike, {COMPONENT}: far-field cutoffs per run from the slope over {WINDOW_CM:.0f} cm\n"
                  f"signal where |slope| > {K_SIGMA:g}σ = {K_SIGMA * noise:.2f} µT/cm for at "
                  f"least {PERSIST_CM:g} cm; dike found in {len(found)} of {len(runs)} runs",
                  fontsize=12)
     ax.grid(alpha=0.3, axis="x")
-    out = FIG_DIR / "small-dike_far_field_cutoffs.png"
+    out = out_path("small-dike_far_field_cutoffs.png")
     fig.savefig(out, dpi=130)
     print(f"Saved {out.relative_to(REPO)}")
     plot_means(runs)
@@ -293,32 +317,35 @@ def plot_means(runs):
     fig, (ax, ax_d) = plt.subplots(2, 1, figsize=(17, 10), sharex=True,
                                    height_ratios=[2, 1], layout="constrained")
     idx = np.arange(len(runs))
-    lm = np.array([r["sides"]["left"][0] for r in runs])
-    ls = np.array([r["sides"]["left"][1] for r in runs])
-    rm = np.array([r["sides"]["right"][0] for r in runs])
-    rs = np.array([r["sides"]["right"][1] for r in runs])
+    # a side with no far field (the dike signal reaches the end of the run) is nan
+    side = lambda r, k, i: r["sides"][k][i] if r["sides"][k] else np.nan
+    lm = np.array([side(r, "left", 0) for r in runs])
+    ls = np.array([side(r, "left", 1) for r in runs])
+    rm = np.array([side(r, "right", 0) for r in runs])
+    rs = np.array([side(r, "right", 1) for r in runs])
     for i in idx:
         ax.plot([i - 0.15, i + 0.15], [lm[i], rm[i]], color="0.75", lw=1, zorder=1)
     ax.errorbar(idx - 0.15, lm, yerr=ls, fmt="o", ms=6, color=left_c, ecolor=left_c,
                 elinewidth=1, capsize=0, label="left of the dike (mean ± SD)", zorder=2)
     ax.errorbar(idx + 0.15, rm, yerr=rs, fmt="s", ms=6, color=right_c, ecolor=right_c,
                 elinewidth=1, capsize=0, label="right of the dike (mean ± SD)", zorder=2)
-    igrf = 51.18
-    ax.axhline(igrf, color="0.3", ls="--", lw=1, label=f"IGRF model for the site ({igrf} µT)")
-    ax.set_ylabel("Far-field mean Btotal (µT)", fontsize=12)
+    if COMPONENT == "Btotal":
+        ax.axhline(IGRF_UT, color="0.3", ls="--", lw=1,
+                   label=f"IGRF model for the site ({IGRF_UT} µT)")
+    ax.set_ylabel(f"Far-field mean {COMPONENT} (µT)", fontsize=12)
     ax.set_title("Far-field mean on each side of the dike, per run", fontsize=13)
     ax.legend(loc="upper left", fontsize=10, frameon=False)
 
     diff = lm - rm
     ax_d.bar(idx, diff, width=0.6, color="0.45")
     ax_d.axhline(0, color="0.2", lw=0.8)
-    med = np.median(diff)
+    med = np.nanmedian(diff)
     ax_d.axhline(med, color="0.2", ls=":", lw=1)
     ax_d.annotate(f"median {med:+.2f} µT", (len(runs) - 0.5, med), xytext=(0, -12),
                   textcoords="offset points", ha="right", fontsize=9, color="0.2")
     ax_d.set_ylabel("Left − right (µT)", fontsize=12)
     ax_d.set_title(f"Difference between the two sides: right higher in "
-                   f"{int((diff < 0).sum())} of {len(runs)} runs", fontsize=13)
+                   f"{int((diff < 0).sum())} of {int(np.isfinite(diff).sum())} runs", fontsize=13)
     ax_d.set_xticks(idx, [f"P{r['pos']:02d} r{r['run']}" for r in runs], rotation=90, fontsize=7)
     for a in (ax, ax_d):
         a.grid(alpha=0.25, axis="y")
@@ -326,10 +353,10 @@ def plot_means(runs):
             a.axvline(i - 0.5, color="0.9", lw=0.8, zorder=0)
         a.spines[["top", "right"]].set_visible(False)
     ax_d.set_xlim(-0.7, len(runs) - 0.3)
-    fig.suptitle(f"Small dike, all {len(runs)} runs: far-field averages (cutoffs from the "
+    fig.suptitle(f"Small dike {COMPONENT}, all {len(runs)} runs: far-field averages (cutoffs from the "
                  f"{WINDOW_CM:.0f} cm slope at {K_SIGMA:g}σ; runs with no dike split at the match)",
                  fontsize=14)
-    out = FIG_DIR / "small-dike_far_field_means.png"
+    out = out_path("small-dike_far_field_means.png")
     fig.savefig(out, dpi=130)
     print(f"Saved {out.relative_to(REPO)}")
 
@@ -362,15 +389,14 @@ def plot_overlay(runs, noise, aligned):
         ax.set_xlabel("Distance from best match to the dike template (cm)", fontsize=12)
     else:
         ax.set_xlabel("Distance along run (cm, as recorded)", fontsize=12)
-    ax.set_ylabel("Btotal (µT)", fontsize=12)
-    ax.set_title(f"Small dike, all {len(runs)} runs: far-field cutoffs from the slope over "
+    ax.set_ylabel(f"{COMPONENT} (µT)", fontsize=12)
+    ax.set_title(f"Small dike {COMPONENT}, all {len(runs)} runs: far-field cutoffs from the slope over "
                  f"{WINDOW_CM:.0f} cm (|slope| > {K_SIGMA:g}σ = {K_SIGMA * noise:.2f} µT/cm "
                  f"for ≥ {PERSIST_CM:g} cm)\ndike found in "
                  f"{sum(r['cut'] is not None for r in runs)} runs; grey = far field "
                  "(the whole run where no dike was found)", fontsize=13)
     ax.grid(alpha=0.3)
-    out = FIG_DIR / ("small-dike_far_field_cutoffs_overlay"
-                     f"{'' if aligned else '_unaligned'}.png")
+    out = out_path(f"small-dike_far_field_cutoffs_overlay{'' if aligned else '_unaligned'}.png")
     fig.savefig(out, dpi=130)
     print(f"Saved {out.relative_to(REPO)}")
 
@@ -408,12 +434,12 @@ def plot_grid(runs, noise):
     for ax in axes[-1]:
         ax.set_xlabel("Distance along run (cm)", fontsize=9)
     for ax in axes[:, 0]:
-        ax.set_ylabel("Btotal (µT)", fontsize=9)
-    fig.suptitle(f"Small dike, all {len(runs)} runs: far-field cutoffs from the slope over "
+        ax.set_ylabel(f"{COMPONENT} (µT)", fontsize=9)
+    fig.suptitle(f"Small dike {COMPONENT}, all {len(runs)} runs: far-field cutoffs from the slope over "
                  f"{WINDOW_CM:.0f} cm (|slope| > {K_SIGMA:g}σ = {K_SIGMA * noise:.2f} µT/cm)\n"
                  "blue shading = far field, orange = dike signal + margin, red bars = steep "
                  f"stretches; grey = raw, black = {WINDOW_CM:.0f} cm average", fontsize=12)
-    out = FIG_DIR / "small-dike_far_field_cutoffs_grid.png"
+    out = out_path("small-dike_far_field_cutoffs_grid.png")
     fig.savefig(out, dpi=110)
     print(f"Saved {out.relative_to(REPO)}")
 
@@ -421,7 +447,6 @@ def plot_grid(runs, noise):
 def plot_far_value(runs):
     """One far-field value per run: mean of all far-field samples, SD and SE bars."""
     c = "#2a78d6"
-    igrf = 51.18
     idx = np.arange(len(runs))
     mean = np.array([r["far"][0] for r in runs])
     sd = np.array([r["far"][1] for r in runs])
@@ -435,8 +460,8 @@ def plot_far_value(runs):
     ax.errorbar(idx, mean, yerr=sd, fmt="none", ecolor=c, alpha=0.3, elinewidth=6, capsize=0)
     ax.errorbar(idx, mean, yerr=se, fmt="o", ms=5, color=c, ecolor="k", elinewidth=1.2, capsize=3)
     ax.text(0.99, 0.97, f"mean of all {len(runs)} runs: {mu:.2f} µT\n"
-            f"SD across runs: {sig:.2f} µT\n2σ band: {mu - 2 * sig:.2f} – {mu + 2 * sig:.2f} µT\n"
-            f"IGRF model for the site: {igrf} µT",
+            f"SD across runs: {sig:.2f} µT\n2σ band: {mu - 2 * sig:.2f} – {mu + 2 * sig:.2f} µT"
+            + (f"\nIGRF model for the site: {IGRF_UT} µT" if COMPONENT == "Btotal" else ""),
             transform=ax.transAxes, ha="right", va="top", fontsize=10,
             bbox=dict(boxstyle="round,pad=0.4", fc="white", ec="0.6"))
     ax.grid(alpha=0.25, axis="y")
@@ -450,13 +475,13 @@ def plot_far_value(runs):
     ax.plot([], [], color="0.85", lw=8, label="± 1 SD across runs")
     ax.plot([], [], color="0.4", ls="--", label="± 2 SD across runs")
     ax.legend(loc="upper left", fontsize=9, frameon=False, ncols=2)
-    ax.set_ylabel("Far-field Btotal (µT)", fontsize=11)
+    ax.set_ylabel(f"Far-field {COMPONENT} (µT)", fontsize=11)
     ax.set_xticks(idx, [f"P{r['pos']:02d} r{r['run']}" for r in runs], rotation=90, fontsize=7)
     ax.set_xlim(-0.7, len(runs) - 0.3)
-    ax.set_title(f"Small dike, all {len(runs)} runs: far-field value per run (every sample "
+    ax.set_title(f"Small dike {COMPONENT}, all {len(runs)} runs: far-field value per run (every sample "
                  f"outside the dike, both sides together; cutoffs from the {WINDOW_CM:.0f} cm "
                  f"slope at {K_SIGMA:g}σ)", fontsize=13)
-    out = FIG_DIR / "small-dike_far_field_value.png"
+    out = out_path("small-dike_far_field_value.png")
     fig.savefig(out, dpi=130)
     print(f"Saved {out.relative_to(REPO)}")
 
@@ -497,11 +522,11 @@ def plot_means_grid(runs):
     for ax in axes[-1]:
         ax.set_xlabel("Distance along run (cm)", fontsize=9)
     for ax in axes[:, 0]:
-        ax.set_ylabel("Btotal (µT)", fontsize=9)
-    fig.suptitle(f"Small dike, all {len(runs)} runs: every sample, dike shaded (cutoffs from the "
+        ax.set_ylabel(f"{COMPONENT} (µT)", fontsize=9)
+    fig.suptitle(f"Small dike {COMPONENT}, all {len(runs)} runs: every sample, dike shaded (cutoffs from the "
                  f"{WINDOW_CM:.0f} cm slope at {K_SIGMA:g}σ)\nboxes and dashed lines = far-field "
                  "mean ± SD on each side (blue = left, orange = right)", fontsize=12)
-    out = FIG_DIR / "small-dike_far_field_means_grid.png"
+    out = out_path("small-dike_far_field_means_grid.png")
     fig.savefig(out, dpi=110)
     print(f"Saved {out.relative_to(REPO)}")
 

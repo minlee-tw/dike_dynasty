@@ -25,7 +25,11 @@ ellie-reprocessing-final-project/
 │   │   └── small-dike_bz_far_field_value.csv   the final far-field number
 │   └── large-dike/
 │       ├── runs/                     60 files, one per run: raw, corrected and anchored Bz
-│       └── large-dike_bz_runs_summary.csv      one row per run
+│       ├── large-dike_bz_runs_summary.csv      one row per run
+│       ├── position-10-repeats/      12 files: position 10, runs 4-15
+│       ├── position-10-speeds/       9 files: 3, 5 and 15 s scans, 3 runs each
+│       ├── position-10-elevations/   11 files: phone 1.1 to 100 cm above the rock
+│       └── large-dike_bz_position-10-experiments_summary.csv   one row per run of those 32
 └── figures/                          only created with --figures; not tracked by git
 ```
 
@@ -73,6 +77,8 @@ There is one row per run, with these columns:
 | `Bz_step_corrected` | jumps removed; the level is arbitrary |
 | `Bz_anchored` | **use this one**: corrected and shifted so the 80–90 cm median is −42.15 µT |
 | `anchor_window` | `yes` for the 80–90 cm samples used to set the level |
+
+The position-10 experiments (repeats, speeds, elevations) are processed in exactly the same way (same step removal, same 80–90 cm anchor to −42.15 µT) and their files have the same columns. `large-dike_bz_position-10-experiments_summary.csv` has one row per run, with `experiment`, `run`, `height_cm`, `scan_time_s`, the file name and the same columns as below. For the high elevations the dike barely shows, so the anchor shift is small (+4 µT at 100 cm).
 
 `large-dike_bz_runs_summary.csv` gives, per run: the number of steps removed, the shift applied, the anchored range and `far_end_loess_slope_uT_per_cm`. That last column shows how flat the anchor stretch is; larger values make the level less certain.
 

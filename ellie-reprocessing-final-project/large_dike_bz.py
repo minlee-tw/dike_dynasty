@@ -51,15 +51,21 @@ Usage (from the repo root, after small_dike_bz.py):
 """
 import argparse
 import csv
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 
-from common import DATA_DIR, FIG_DIR, REPO, load, loess_slope, regular_runs, run_name
+from common import DATA_DIR, FIG_DIR, NAMED_DIR, REPO, load, loess_slope, regular_runs, run_name
 
 OUT_DIR = DATA_DIR / "large-dike"
 SMALL_DIKE_VALUE = DATA_DIR / "small-dike" / "small-dike_bz_far_field_value.csv"
 ANCHOR_CM = (80.0, 90.0)     # far end of each run, set to the small-dike far field (median)
+# The position-10 experiments, processed the same way as the position runs.
+# metadata.csv experiment -> (output folder, label column, figure label)
+EXTRA = {"repeats": ("position-10-repeats", "run", "run"),
+         "speeds": ("position-10-speeds", "scan_time_s", "scan time (s)"),
+         "heights": ("position-10-elevations", "height_cm", "elevation (cm)")}
 
 
 def small_dike_far_field():
@@ -88,6 +94,19 @@ def stitch(d, thr=20, k=5):
     return z, jumps
 
 
+def process(f):
+    """Stitch and anchor one run file; returns the arrays used for output and figures."""
+    d = load(f)
+    z, jumps = stitch(d)
+    t = d["time"].to_numpy()
+    x = d["distance_cm"].to_numpy()
+    anchor = (x >= ANCHOR_CM[0]) & (x <= ANCHOR_CM[1])
+    shift = FAR_FIELD_BZ_UT - np.median(z[anchor])
+    ji = np.searchsorted(t, jumps)
+    return dict(path=f, t=t, x=x, raw=d["Bz"].to_numpy(), z=z, za=z + shift, shift=shift,
+                anchor=anchor, jump_i=ji, jump_x=x[ji])
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--figures", action="store_true", help="also write the figures")
@@ -95,46 +114,102 @@ def main():
 
     runs = []
     for pos, run, f in regular_runs("large-dike"):
-        d = load(f)
-        z, jumps = stitch(d)
-        t = d["time"].to_numpy()
-        x = d["distance_cm"].to_numpy()
-        anchor = (x >= ANCHOR_CM[0]) & (x <= ANCHOR_CM[1])
-        shift = FAR_FIELD_BZ_UT - np.median(z[anchor])
-        runs.append(dict(pos=pos, run=run, path=f, t=t, x=x, raw=d["Bz"].to_numpy(), z=z,
-                         za=z + shift, shift=shift, anchor=anchor,
-                         jump_i=np.searchsorted(t, jumps), jump_x=x[np.searchsorted(t, jumps)]))
-        first = f"{jumps[0]:5.2f}s" if jumps else "  -  "
-        print(f"pos {pos:02d} run {run}: {len(jumps):2d} steps, first {first}, "
-              f"corrected min {z.min():6.0f} max {z.max():6.0f}, anchored "
-              f"{(z + shift).min():6.0f} to {(z + shift).max():6.0f}")
+        r = process(f)
+        r.update(pos=pos, run=run)
+        runs.append(r)
+        first = f"{r['t'][r['jump_i'][0]]:5.2f}s" if len(r["jump_i"]) else "  -  "
+        print(f"pos {pos:02d} run {run}: {len(r['jump_i']):2d} steps, first {first}, "
+              f"corrected min {r['z'].min():6.0f} max {r['z'].max():6.0f}, anchored "
+              f"{r['za'].min():6.0f} to {r['za'].max():6.0f}")
     write_outputs(runs)
+
+    extra = extra_runs()
+    for exp, rs in extra.items():
+        for r in rs:
+            print(f"{exp} {EXTRA[exp][2]} {r['label']:>5}: {len(r['jump_i']):2d} steps, shift "
+                  f"{r['shift']:+7.1f}, anchored {r['za'].min():6.0f} to {r['za'].max():6.0f}")
+    write_extra_outputs(extra)
+
     if args.figures:
         FIG_DIR.mkdir(exist_ok=True)
         plot_overview(runs)
         plot_anchored_grid(runs)
         plot_corrected_to_anchored(runs)
+        plot_extra(extra, runs)
+
+
+def extra_runs():
+    """{experiment: [run dicts]} for the position-10 repeats, speeds and elevations."""
+    with open(NAMED_DIR / "metadata.csv", newline="") as fh:
+        meta = [m for m in csv.DictReader(fh) if m["dike"] == "large-dike" and m["experiment"] in EXTRA]
+    out = {exp: [] for exp in EXTRA}
+    for m in meta:
+        exp = m["experiment"]
+        r = process(NAMED_DIR / m["labeled_file"])
+        r.update(meta=m, label=m[EXTRA[exp][1]])
+        out[exp].append(r)
+    for exp, rs in out.items():
+        rs.sort(key=lambda r: (float(r["label"]), int(r["meta"]["run"] or 0)))
+    return out
+
+
+def write_run_file(r, out, header):
+    step = np.zeros(len(r["x"]), bool)
+    step[r["jump_i"]] = True
+    with open(out, "w", newline="") as fh:
+        fh.write(f"# {header} (Bz only): "
+                 f"{len(r['jump_i'])} recalibration steps removed; anchored so the median "
+                 f"over {ANCHOR_CM[0]:g}-{ANCHOR_CM[1]:g} cm is {FAR_FIELD_BZ_UT} uT "
+                 f"(shift {r['shift']:+.2f} uT)\n")
+        w = csv.writer(fh)
+        w.writerow(["time", "distance_cm", "Bz_raw", "recalibration_step", "Bz_step_corrected",
+                    "Bz_anchored", "anchor_window"])
+        for i in range(len(r["x"])):
+            w.writerow([f"{r['t'][i]:.3f}", f"{r['x'][i]:.2f}", f"{r['raw'][i]:.2f}",
+                        "yes" if step[i] else "no", f"{r['z'][i]:.2f}", f"{r['za'][i]:.2f}",
+                        "yes" if r["anchor"][i] else "no"])
+
+
+def far_end_slope(r):
+    s = loess_slope(r["x"], r["z"], 6.0)
+    return np.nanmedian(np.abs(s[(r["x"] >= 77) & (r["x"] <= 87)]))
+
+
+def write_extra_outputs(extra):
+    """Per-run CSVs (same columns as runs/) in one folder per experiment, and one summary."""
+    for exp, rs in extra.items():
+        folder = OUT_DIR / EXTRA[exp][0]
+        folder.mkdir(parents=True, exist_ok=True)
+        for r in rs:
+            m = r["meta"]
+            what = {"repeats": f"run {m['run']}", "speeds": f"{m['scan_time_s']} s scan, run {m['run']}",
+                    "heights": f"elevation {m['height_cm']} cm"}[exp]
+            write_run_file(r, folder / f"{Path(r['path']).stem}_bz.csv",
+                           f"large dike position 10, {what}")
+        print(f"Saved {len(rs)} run files to {folder.relative_to(REPO)}")
+
+    out = OUT_DIR / "large-dike_bz_position-10-experiments_summary.csv"
+    with open(out, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["experiment", "position", "run", "height_cm", "scan_time_s", "file",
+                    "steps_removed", "corrected_median_80_90cm_uT", "shift_uT",
+                    "anchored_min_uT", "anchored_max_uT", "far_end_loess_slope_uT_per_cm"])
+        for exp, rs in extra.items():
+            for r in rs:
+                m = r["meta"]
+                w.writerow([exp, m["position"], m["run"], m["height_cm"], m["scan_time_s"],
+                            f"{Path(r['path']).stem}_bz.csv", len(r["jump_i"]),
+                            f"{np.median(r['z'][r['anchor']]):.2f}", f"{r['shift']:.2f}",
+                            f"{r['za'].min():.2f}", f"{r['za'].max():.2f}", f"{far_end_slope(r):.2f}"])
+    print(f"Saved {out.relative_to(REPO)}")
 
 
 def write_outputs(runs):
     """Per-run CSVs with every sample, and a one-row-per-run summary."""
     (OUT_DIR / "runs").mkdir(parents=True, exist_ok=True)
     for r in runs:
-        step = np.zeros(len(r["x"]), bool)
-        step[r["jump_i"]] = True
-        out = OUT_DIR / "runs" / run_name("large-dike", r["pos"], r["run"], r["path"])
-        with open(out, "w", newline="") as fh:
-            fh.write(f"# large dike position {r['pos']} run {r['run']} (Bz only): "
-                     f"{len(r['jump_i'])} recalibration steps removed; anchored so the median "
-                     f"over {ANCHOR_CM[0]:g}-{ANCHOR_CM[1]:g} cm is {FAR_FIELD_BZ_UT} uT "
-                     f"(shift {r['shift']:+.2f} uT)\n")
-            w = csv.writer(fh)
-            w.writerow(["time", "distance_cm", "Bz_raw", "recalibration_step", "Bz_step_corrected",
-                        "Bz_anchored", "anchor_window"])
-            for i in range(len(r["x"])):
-                w.writerow([f"{r['t'][i]:.3f}", f"{r['x'][i]:.2f}", f"{r['raw'][i]:.2f}",
-                            "yes" if step[i] else "no", f"{r['z'][i]:.2f}", f"{r['za'][i]:.2f}",
-                            "yes" if r["anchor"][i] else "no"])
+        write_run_file(r, OUT_DIR / "runs" / run_name("large-dike", r["pos"], r["run"], r["path"]),
+                       f"large dike position {r['pos']} run {r['run']}")
     print(f"Saved {len(runs)} run files to {(OUT_DIR / 'runs').relative_to(REPO)}")
 
     out = OUT_DIR / "large-dike_bz_runs_summary.csv"
@@ -143,11 +218,9 @@ def write_outputs(runs):
         w.writerow(["position", "run", "steps_removed", "corrected_median_80_90cm_uT", "shift_uT",
                     "anchored_min_uT", "anchored_max_uT", "far_end_loess_slope_uT_per_cm"])
         for r in runs:
-            s = loess_slope(r["x"], r["z"], 6.0)
             w.writerow([r["pos"], r["run"], len(r["jump_i"]),
                         f"{np.median(r['z'][r['anchor']]):.2f}", f"{r['shift']:.2f}",
-                        f"{r['za'].min():.2f}", f"{r['za'].max():.2f}",
-                        f"{np.nanmedian(np.abs(s[(r['x'] >= 77) & (r['x'] <= 87)])):.2f}"])
+                        f"{r['za'].min():.2f}", f"{r['za'].max():.2f}", f"{far_end_slope(r):.2f}"])
     print(f"Saved {out.relative_to(REPO)}")
 
 
@@ -262,6 +335,46 @@ def plot_corrected_to_anchored(runs):
                  "(colour = position)", fontsize=14)
     out = FIG_DIR / "large-dike_bz_corrected_to_anchored.png"
     fig.savefig(out, dpi=120)
+    print(f"Saved {out.relative_to(REPO)}")
+
+
+def plot_extra(extra, runs):
+    """Position-10 experiments: step-corrected (left) and anchored (right), one row each,
+    with the three regular position-10 runs in grey for reference."""
+    ref = [r for r in runs if r["pos"] == 10]
+    fig, axes = plt.subplots(len(extra), 2, figsize=(18, 5.2 * len(extra)), sharex=True,
+                             squeeze=False, layout="constrained")
+    for row, (exp, rs) in enumerate(extra.items()):
+        cmap = plt.get_cmap("viridis")
+        labels = sorted({float(r["label"]) for r in rs})
+        for r in ref:
+            for col, key in enumerate(("z", "za")):
+                axes[row, col].plot(r["x"], r[key], color="0.6", lw=0.8,
+                                    label="position 10, runs 1-3" if r["run"] == 1 else None)
+        seen = set()
+        for r in rs:
+            c = cmap(labels.index(float(r["label"])) / max(len(labels) - 1, 1) * 0.9)
+            lab = f"{EXTRA[exp][2]} {r['label']}" if r["label"] not in seen else None
+            seen.add(r["label"])
+            axes[row, 0].plot(r["x"], r["z"], color=c, lw=0.8)
+            axes[row, 1].plot(r["x"], r["za"], color=c, lw=0.8, label=lab)
+        axes[row, 0].set_title(f"{EXTRA[exp][0]} ({len(rs)} runs): calibration steps removed "
+                               "(levels arbitrary)", fontsize=12)
+        axes[row, 1].set_title(f"{EXTRA[exp][0]}: anchored, 80-90 cm median = "
+                               f"{FAR_FIELD_BZ_UT} µT", fontsize=12)
+        axes[row, 1].axhline(FAR_FIELD_BZ_UT, color="k", ls="--", lw=1)
+        axes[row, 1].legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1), frameon=False)
+        for a in axes[row]:
+            a.axvspan(*ANCHOR_CM, color="0.5", alpha=0.15, lw=0)
+            a.set_ylabel("Bz (µT)")
+            a.grid(alpha=0.3)
+            a.set_xlim(0, 90)
+    for a in axes[-1]:
+        a.set_xlabel("Distance along profile (cm)")
+    fig.suptitle("Large dike, position-10 experiments: Bz with calibration steps removed and "
+                 "anchored at the far end", fontsize=14)
+    out = FIG_DIR / "large-dike_bz_position-10-experiments.png"
+    fig.savefig(out, dpi=110)
     print(f"Saved {out.relative_to(REPO)}")
 
 
